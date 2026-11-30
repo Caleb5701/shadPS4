@@ -34,9 +34,9 @@
 #include "common/memory_patcher.h"
 #include "core/cpu_patches.h"
 #include "core/d1_frame_rate.h"
+#include "core/d1_jump_timing.h"
 #include "core/d1_native_video.h"
 #include "core/d1_video.h"
-#include "core/d1_jump_timing.h"
 #include "core/d1_weapon_timing.h"
 
 namespace Core::D1FrameRate {
@@ -70,9 +70,35 @@ uintptr_t Pointer(u64 vaddr) {
     return static_cast<uintptr_t>(Read<u64>(MemoryPatcher::g_eboot_address + vaddr));
 }
 
+// D1_OUTER_CADENCE_FOLLOW=1: the 60 Hz client patch points the present deadline (0x594A3B) at the
+// cadence table's +0x28, which stays 16,683 us, so any rate above 60 is held to 60 fps. Following
+// the rate there (as +0x08 does) lifts that cap with the 60 Hz patch booted. Default off.
+// Only when that patch is in place: 0x594A3B must read add rcx,[rsi+0x28] (48 03 4E 28), so +0x28
+// is written only where it is known to be the present deadline.
+bool FollowOuterCadence() {
+    static const bool on = [] {
+        const char* e = std::getenv("D1_OUTER_CADENCE_FOLLOW");
+        if (e == nullptr || *e == '\0' || *e == '0') {
+            return false;
+        }
+        constexpr std::array<u8, 4> patched = {0x48, 0x03, 0x4E, 0x28};
+        const bool applied =
+            std::memcmp(reinterpret_cast<const void*>(MemoryPatcher::g_eboot_address + 0x594A3B),
+                        patched.data(), patched.size()) == 0;
+        LOG_INFO(Lib_VideoOut, "D1_OUTER_CADENCE_FOLLOW: {}",
+                 applied ? "on (60 Hz patch's outer cadence found)"
+                         : "ignored: the 60 Hz patch's outer cadence is not applied");
+        return applied;
+    }();
+    return on;
+}
+
 void Apply(uintptr_t table, uintptr_t clock, u32 rate) {
     Write<u32>(clock + 0x04, rate);
     Write<u64>(table + 0x08, static_cast<u64>(1001000.0 / rate + 0.5));
+    if (FollowOuterCadence()) {
+        Write<u64>(table + 0x28, static_cast<u64>(1001000.0 / rate + 0.5));
+    }
     Write<u64>(table + 0x38, rate);
     Write<u64>(table + 0x40, static_cast<u64>(1000000.0 / rate + 0.5));
     Write<float>(clock + 0x08, 1.0f / static_cast<float>(rate));

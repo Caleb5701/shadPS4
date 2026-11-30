@@ -6,7 +6,7 @@
 # D1: check only the lines the d1 series (or this pull request) changes. Upstream v0.19.0 itself has
 # trailing whitespace and unformatted lines in files we don't touch, so whole-tree checks fail on
 # every push. Bump D1_UPSTREAM when rebasing onto a newer upstream release.
-D1_UPSTREAM=v.0.19.0
+D1_UPSTREAM=9e69bc0b
 if [ "$GITHUB_EVENT_NAME" = "pull_request" ]; then
     base="${COMMIT_RANGE%%..*}"
 else
@@ -19,7 +19,7 @@ if git diff -U0 "$base" HEAD -- src '*.yml' '*.md' '*.txt' CMakeLists.txt | grep
 fi
 
 # Default clang-format points to default 3.5 version one
-CLANG_FORMAT=clang-format-19
+CLANG_FORMAT=clang-format-23
 $CLANG_FORMAT --version
 
 out="$(git-clang-format-19 --binary "$CLANG_FORMAT" --diff --extensions cpp,h "$base" -- src || true)"

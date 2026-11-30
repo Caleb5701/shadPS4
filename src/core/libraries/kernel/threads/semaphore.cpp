@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2024 shadPS4 Emulator Project
+// SPDX-FileCopyrightText: Copyright 2024-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <condition_variable>
@@ -94,10 +94,10 @@ static s32 PthreadSemWait(PthreadSem* sem, const OrbisKernelTimespec* abstime, u
 
             // This is the host equivalent of entering a cancellation-point umtx wait. Resetting
             // the predicate and publishing the waiter are serialized with sem_post.
-            curthread->cancel_point = true;
+            curthread->CancelPoint() = true;
             curthread->ClearWake();
             if (curthread->ShouldCancel()) {
-                curthread->cancel_point = false;
+                curthread->CancelPoint() = false;
                 cancel_before_wait = true;
             } else {
                 sem->waiters.push_back(curthread);
@@ -133,7 +133,7 @@ static s32 PthreadSemWait(PthreadSem* sem, const OrbisKernelTimespec* abstime, u
             ScopedPthreadCritical critical{curthread};
             std::scoped_lock lock{sem->wait_mutex};
             sem->waiters.remove(curthread);
-            curthread->cancel_point = false;
+            curthread->CancelPoint() = false;
         }
 
         // A post racing the timeout wins if its token is still available, as in libkernel's
@@ -245,7 +245,7 @@ public:
                 priority = g_curthread->attr.prio;
             }
 
-            thr_name = g_curthread->name;
+            thr_name = g_curthread->GetName();
         }
 
         [[nodiscard]] s32 GetResult() const {
@@ -443,7 +443,7 @@ s32 PS4_SYSV_ABI posix_sem_post(PthreadSem** sem) {
         // libkernel wakes every waiter after incrementing the value. Only waiters that win the
         // value CAS return; the rest publish themselves again and continue waiting.
         for (Pthread* waiter : (*sem)->waiters) {
-            waiter->wake_sema.release();
+            waiter->Wake();
         }
         (*sem)->waiters.clear();
     }
@@ -457,6 +457,14 @@ s32 PS4_SYSV_ABI posix_sem_getvalue(PthreadSem** sem, s32* sval) {
     }
     if (sval) {
         *sval = (*sem)->value;
+    }
+    return 0;
+}
+
+s32 PS4_SYSV_ABI posix_sem_setname(PthreadSem** sem, const char* name) {
+    if (!name) {
+        *__Error() = POSIX_EINVAL;
+        return -1;
     }
     return 0;
 }
@@ -557,6 +565,7 @@ void RegisterSemaphore(Core::Loader::SymbolsResolver* sym) {
     LIB_FUNCTION("4SbrhCozqQU", "libkernel", 1, "libkernel", posix_sem_reltimedwait_np);
     LIB_FUNCTION("IKP8typ0QUk", "libkernel", 1, "libkernel", posix_sem_post);
     LIB_FUNCTION("Bq+LRV-N6Hk", "libkernel", 1, "libkernel", posix_sem_getvalue);
+    LIB_FUNCTION("-wUggz2S5yk", "libkernel", 1, "libkernel", posix_sem_setname);
 
     LIB_FUNCTION("GEnUkDZoUwY", "libkernel", 1, "libkernel", scePthreadSemInit);
     LIB_FUNCTION("Vwc+L05e6oE", "libkernel", 1, "libkernel", scePthreadSemDestroy);

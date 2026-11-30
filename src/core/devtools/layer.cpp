@@ -9,6 +9,7 @@
 #include "SDL3/SDL_log.h"
 #include "common/singleton.h"
 #include "common/types.h"
+#include "core/d1_qol.h"
 #include "core/debug_state.h"
 #include "core/emulator_settings.h"
 #include "core/emulator_state.h"
@@ -31,7 +32,7 @@ using L = ::Core::Devtools::Layer;
 
 static bool show_simple_fps = false;
 static bool visibility_toggled = false;
-static float fps_anchor_width = FLT_MAX;
+static bool fps_pinned = false;
 static bool show_quit_window = false;
 
 static bool show_volume = false;
@@ -289,6 +290,9 @@ void L::DrawSimple() {
     }
     Text("%d FPS (%.1f ms)", static_cast<int>(std::round(frameRate)), 1000.0f / frameRate);
     PopStyleColor();
+    if (const auto d1_line = ::Core::D1Qol::FrameTimeText(); !d1_line.empty()) { // D1
+        TextUnformatted(d1_line.c_str());
+    }
 }
 
 static void LoadSettings(const char* line) {
@@ -331,6 +335,7 @@ static void LoadSettings(const char* line) {
 void L::SetupSettings() {
     frame_graph.is_open = true;
     show_simple_fps = EmulatorSettings.IsShowFpsCounter();
+    visibility_toggled = show_simple_fps;
 
     using SettingLoader = void (*)(const char*);
 
@@ -423,15 +428,16 @@ void L::Draw() {
         if (Begin("Video Info", nullptr,
                   ImGuiWindowFlags_NoNav | ImGuiWindowFlags_NoDecoration |
                       ImGuiWindowFlags_AlwaysAutoResize | ImGuiWindowFlags_NoDocking)) {
-            if (const float width = GetIO().DisplaySize.x; width != fps_anchor_width) {
-                visibility_toggled |= GetWindowPos().x + GetCurrentWindowRead()->SizeFull.x >=
-                                      fps_anchor_width - 1.0f;
-                fps_anchor_width = width;
-            }
-            // Set window position to top left if it was toggled on
             if (visibility_toggled) {
-                SetWindowPos("Video Info", {999999.0f, 0.0f}, ImGuiCond_Always);
+                fps_pinned = true;
                 visibility_toggled = false;
+            }
+            if (GetCurrentContext()->MovingWindow == GetCurrentWindowRead() &&
+                IsMouseDragging(ImGuiMouseButton_Left)) {
+                fps_pinned = false;
+            }
+            if (fps_pinned) {
+                SetWindowPos({GetIO().DisplaySize.x - GetCurrentWindowRead()->SizeFull.x, 0.0f});
             }
             if (BeginPopupContextWindow()) {
 #define M(label, value)                                                                            \
@@ -470,8 +476,9 @@ void L::Draw() {
             SetWindowFontScale(1.5f);
             Overlay::TextCentered("Are you sure you want to quit?");
             NewLine();
-            Text("Press Escape or Circle/B button to cancel");
-            Text("Press Enter or Cross/A button to quit");
+            const bool is_circle_enter = EmulatorSettings.IsCircleEnter();
+            Text("Press Escape or %s button to cancel", is_circle_enter ? "✕ / A" : "○ / B");
+            Text("Press Enter or %s button to quit", is_circle_enter ? "○ / B" : "✕ / A");
 
             if (IsKeyPressed(ImGuiKey_Escape, false) ||
                 (IsKeyPressed(ImGuiKey_GamepadFaceRight, false))) {

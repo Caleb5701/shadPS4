@@ -1,4 +1,4 @@
-// SPDX-FileCopyrightText: Copyright 2025 shadPS4 Emulator Project
+// SPDX-FileCopyrightText: Copyright 2025-2026 shadPS4 Emulator Project
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
@@ -77,6 +77,16 @@ int PS4_SYSV_ABI posix_pthread_cond_init(PthreadCondT* cond, const PthreadCondAt
     return CondInit(cond, cond_attr, nullptr);
 }
 
+int PS4_SYSV_ABI posix_pthread_cond_setname_np(PthreadCondT* cond, const char* name) {
+    if (!name) {
+        return POSIX_EINVAL;
+    }
+    if (*cond) {
+        (*cond)->name = name;
+    }
+    return 0;
+}
+
 int PS4_SYSV_ABI scePthreadCondInit(PthreadCondT* cond, const PthreadCondAttrT* cond_attr,
                                     const char* name) {
     *cond = nullptr;
@@ -104,7 +114,7 @@ int PthreadCond::Wait(PthreadMutexT* mutex, const OrbisKernelTimespec* abstime, 
     }
 
     Pthread* curthread = g_curthread;
-    ASSERT_MSG(curthread->wchan == nullptr, "Thread was already on queue.");
+    ASSERT_MSG(curthread->Wchan() == nullptr, "Thread was already on queue.");
     PthreadTestCancel();
     SleepqLock(this);
 
@@ -136,7 +146,7 @@ int PthreadCond::Wait(PthreadMutexT* mutex, const OrbisKernelTimespec* abstime, 
     int error = 0;
     bool first_sleep = true;
     for (;;) {
-        curthread->cancel_point = true;
+        curthread->CancelPoint() = true;
         curthread->ClearWake();
         const bool cancel_pending = curthread->ShouldCancel();
         SleepqUnlock(this);
@@ -161,7 +171,7 @@ int PthreadCond::Wait(PthreadMutexT* mutex, const OrbisKernelTimespec* abstime, 
             }
         }
         SleepqLock(this);
-        if (curthread->wchan == nullptr) {
+        if (curthread->Wchan() == nullptr) {
             error = 0;
             break;
         } else if (curthread->ShouldCancel()) {
@@ -174,7 +184,7 @@ int PthreadCond::Wait(PthreadMutexT* mutex, const OrbisKernelTimespec* abstime, 
             SleepqUnlock(this);
             curthread->mutex_obj = nullptr;
             mp->CvLock(recurse);
-            curthread->cancel_point = false;
+            curthread->CancelPoint() = false;
             PthreadTestCancel();
             return 0;
         } else if (error == POSIX_ETIMEDOUT) {
@@ -190,7 +200,7 @@ int PthreadCond::Wait(PthreadMutexT* mutex, const OrbisKernelTimespec* abstime, 
     SleepqUnlock(this);
     curthread->mutex_obj = nullptr;
     const int error2 = mp->CvLock(recurse);
-    curthread->cancel_point = false;
+    curthread->CancelPoint() = false;
     PthreadCancelInterrupt();
     if (error == 0) {
         error = error2;
@@ -231,7 +241,7 @@ int PthreadCond::Signal(Pthread* thread) {
         if (ret != ORBIS_OK) {
             return ret;
         }
-        thread->lock->unlock();
+        thread->GetLock().unlock();
     }
 
     SleepqLock(this);
@@ -264,12 +274,12 @@ int PthreadCond::Signal(Pthread* thread) {
     PthreadMutex* mp = td->mutex_obj;
     has_user_waiters = SleepqRemove(sq, td);
 
-    WakeSemaphore* wake_address = &td->wake_sema;
+    WakeSemaphore* wake_address = &td->GetHostContext()->wake_sema;
     if (mp != nullptr && curthread != nullptr && mp->m_owner.load() == curthread) {
         if (curthread->nwaiter_defer >= Pthread::MaxDeferWaiters) {
             curthread->WakeAll();
         }
-        curthread->defer_waiters[curthread->nwaiter_defer++] = &td->wake_sema;
+        curthread->defer_waiters[curthread->nwaiter_defer++] = &td->GetHostContext()->wake_sema;
         mp->m_flags |= PthreadMutexFlags::Deferred;
         wake_address = nullptr;
     }
@@ -301,7 +311,7 @@ int PthreadCond::Broadcast() {
             if (curthread->nwaiter_defer >= Pthread::MaxDeferWaiters) {
                 curthread->WakeAll();
             }
-            curthread->defer_waiters[curthread->nwaiter_defer++] = &td->wake_sema;
+            curthread->defer_waiters[curthread->nwaiter_defer++] = &td->GetHostContext()->wake_sema;
             mp->m_flags |= PthreadMutexFlags::Deferred;
         } else {
             if (ba2->count >= Pthread::MaxDeferWaiters) {
@@ -310,7 +320,7 @@ int PthreadCond::Broadcast() {
                 }
                 ba2->count = 0;
             }
-            ba2->immediate_wakes[ba2->count++] = &td->wake_sema;
+            ba2->immediate_wakes[ba2->count++] = &td->GetHostContext()->wake_sema;
         }
     };
 
@@ -439,6 +449,8 @@ void RegisterCond(Core::Loader::SymbolsResolver* sym) {
     LIB_FUNCTION("CI6Qy73ae10", "libkernel", 1, "libkernel", posix_pthread_cond_signalto_np);
     LIB_FUNCTION("mkx2fVhNMsg", "libkernel", 1, "libkernel", posix_pthread_cond_broadcast);
     LIB_FUNCTION("RXXqi4CtF8w", "libkernel", 1, "libkernel", posix_pthread_cond_destroy);
+    LIB_FUNCTION("EZ8h70dtFLg", "libkernel", 1, "libkernel", posix_pthread_cond_setname_np);
+    LIB_FUNCTION("EZ8h70dtFLg", "libkernel_psmkit", 1, "libkernel", posix_pthread_cond_setname_np);
 
     // Orbis
     LIB_FUNCTION("m5-2bsNfv7s", "libkernel", 1, "libkernel", ORBIS(posix_pthread_condattr_init));
