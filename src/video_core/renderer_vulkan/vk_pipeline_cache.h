@@ -3,6 +3,8 @@
 
 #pragma once
 
+#include <filesystem>
+#include <future>
 #include <variant>
 #include <tsl/robin_map.h>
 #include "shader_recompiler/profile.h"
@@ -115,6 +117,9 @@ private:
                                    Shader::Backend::Bindings& binding);
     const Shader::RuntimeInfo& BuildRuntimeInfo(Shader::HwStage stage, Shader::SwStage l_stage);
 
+    std::vector<u8> LoadDriverCache();
+    void SaveDriverCache();
+
     [[nodiscard]] bool IsPipelineCacheDirty() const {
         return num_new_pipelines > 0;
     }
@@ -142,6 +147,10 @@ private:
     const GraphicsPipeline* d1_last_pipeline{};
     ComputePipelineKey compute_key{};
     u32 num_new_pipelines{}; // new pipelines added to the cache since the game start
+    // D1 (D1_DRIVER_PIPELINE_CACHE): the driver's compiled pipelines, kept on disk between runs.
+    std::filesystem::path driver_cache_path;
+    u32 driver_cache_saved_at{};
+    std::future<void> driver_cache_write;
 
     // Only if Config::collectShadersForDebug()
     tsl::robin_map<vk::ShaderModule,

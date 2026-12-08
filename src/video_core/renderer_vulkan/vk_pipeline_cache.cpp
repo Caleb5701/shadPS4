@@ -2,8 +2,11 @@
 // SPDX-License-Identifier: GPL-2.0-or-later
 
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <ranges>
 
+#include "common/elf_info.h"
 #include "common/hash.h"
 #include "common/io_file.h"
 #include "common/path_util.h"
@@ -392,15 +395,107 @@ PipelineCache::PipelineCache(const Instance& instance_, Scheduler& scheduler_,
         .fast_shader_math = EmulatorSettings.IsFastShaderMath(),
         .support_bda = instance_.IsBufferDeviceAddressSupported(),
     };
-    WarmUp();
-
-    auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique({});
+    const auto driver_cache = LoadDriverCache();
+    const vk::PipelineCacheCreateInfo cache_ci = {
+        .initialDataSize = driver_cache.size(),
+        .pInitialData = driver_cache.data(),
+    };
+    auto [cache_result, cache] = instance.GetDevice().createPipelineCacheUnique(cache_ci);
     ASSERT_MSG(cache_result == vk::Result::eSuccess, "Failed to create pipeline cache: {}",
                vk::to_string(cache_result));
     pipeline_cache = std::move(cache);
+
+    // D1: warm up after the pipeline cache exists, so preloaded pipelines go through it.
+    WarmUp();
+    if (driver_cache.empty()) {
+        SaveDriverCache();
+    }
 }
 
-PipelineCache::~PipelineCache() = default;
+constexpr u32 DriverCacheSaveInterval = 64;
+
+PipelineCache::~PipelineCache() {
+    if (driver_cache_write.valid()) {
+        driver_cache_write.wait();
+    }
+    if (num_new_pipelines != driver_cache_saved_at) {
+        SaveDriverCache();
+        if (driver_cache_write.valid()) {
+            driver_cache_write.wait();
+        }
+    }
+}
+
+// D1: the driver's own pipeline cache was created empty and never written, so every run paid
+// for vkCreate*Pipelines again unless the driver kept its own disk cache.
+std::vector<u8> PipelineCache::LoadDriverCache() {
+    const char* env = std::getenv("D1_DRIVER_PIPELINE_CACHE");
+    if (!EmulatorSettings.IsPipelineCacheEnabled() || (env && std::strcmp(env, "0") == 0)) {
+        return {};
+    }
+    const auto serial = Common::ElfInfo::Instance().GameSerial();
+    if (serial.empty()) {
+        return {};
+    }
+    using namespace Common::FS;
+    driver_cache_path = GetUserPath(PathType::CacheDir) / fmt::format("{}.vkpipelines", serial);
+
+    std::error_code ec;
+    if (!std::filesystem::exists(driver_cache_path, ec)) {
+        return {};
+    }
+    const auto file = IOFile{driver_cache_path, FileAccessMode::Read};
+    std::vector<u8> data(file.GetSize());
+    if (file.Read(data) != data.size() || data.size() < sizeof(VkPipelineCacheHeaderVersionOne)) {
+        LOG_WARNING(Render_Vulkan, "Driver pipeline cache {} is truncated, ignoring it",
+                    driver_cache_path.string());
+        return {};
+    }
+    VkPipelineCacheHeaderVersionOne header{};
+    std::memcpy(&header, data.data(), sizeof(header));
+    const auto uuid = instance.GetPipelineCacheUUID();
+    if (header.headerSize < sizeof(header) ||
+        header.headerVersion != VK_PIPELINE_CACHE_HEADER_VERSION_ONE ||
+        header.vendorID != instance.GetVendorID() || header.deviceID != instance.GetDeviceID() ||
+        std::memcmp(header.pipelineCacheUUID, uuid.data(), VK_UUID_SIZE) != 0) {
+        LOG_INFO(Render_Vulkan, "Driver pipeline cache is from another GPU or driver, rebuilding");
+        return {};
+    }
+    LOG_INFO(Render_Vulkan, "Loaded driver pipeline cache ({} KiB)", data.size() / 1024);
+    return data;
+}
+
+void PipelineCache::SaveDriverCache() {
+    if (driver_cache_path.empty() || !pipeline_cache) {
+        return;
+    }
+    if (driver_cache_write.valid() &&
+        driver_cache_write.wait_for(std::chrono::seconds{0}) != std::future_status::ready) {
+        return;
+    }
+    auto [result, data] = instance.GetDevice().getPipelineCacheData(*pipeline_cache);
+    if (result != vk::Result::eSuccess || data.empty()) {
+        return;
+    }
+    driver_cache_saved_at = num_new_pipelines;
+    driver_cache_write = std::async(std::launch::async, [path = driver_cache_path,
+                                                         data = std::move(data)] {
+        using namespace Common::FS;
+        auto tmp = path;
+        tmp += ".tmp";
+        {
+            const auto file = IOFile{tmp, FileAccessMode::Create};
+            if (file.WriteSpan(std::span<const u8>{data}) != data.size()) {
+                return;
+            }
+        }
+        std::error_code ec;
+        std::filesystem::rename(tmp, path, ec);
+        if (ec) {
+            LOG_WARNING(Render_Vulkan, "Could not save driver pipeline cache: {}", ec.message());
+        }
+    });
+}
 
 const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectParams params) {
     draw_indirect_params = params;
@@ -427,6 +522,9 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
 
         RegisterPipelineData(graphics_key, pipeline_hash, sdata);
         ++num_new_pipelines;
+        if (num_new_pipelines - driver_cache_saved_at >= DriverCacheSaveInterval) {
+            SaveDriverCache();
+        }
 
         if (EmulatorSettings.IsShaderCollect()) {
             for (auto stage = 0; stage < MaxShaderStages; ++stage) {
@@ -459,6 +557,9 @@ const ComputePipeline* PipelineCache::GetComputePipeline() {
                                                        modules[0], sdata, false);
         RegisterPipelineData(compute_key, sdata);
         ++num_new_pipelines;
+        if (num_new_pipelines - driver_cache_saved_at >= DriverCacheSaveInterval) {
+            SaveDriverCache();
+        }
 
         if (EmulatorSettings.IsShaderCollect()) {
             auto& m = modules[0];
