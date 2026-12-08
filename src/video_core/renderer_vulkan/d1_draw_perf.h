@@ -152,6 +152,7 @@ enum class Counter : std::uint32_t {
     GuestCommandBuffers,
     WaitSpins,
     WaitYields,
+    AsyncPipelineSkips, ///< draws skipped while their pipeline compiled in the background
     Count,
 };
 

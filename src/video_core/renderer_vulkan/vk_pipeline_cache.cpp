@@ -415,6 +415,14 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
         D1DrawPerf::Count(D1DrawPerf::Counter::PipelineMemoHits);
         return d1_last_pipeline;
     }
+    if (D1AsyncOn() && graphics_pipelines.find(graphics_key) == graphics_pipelines.end()) {
+        const GraphicsPipeline* pipeline = D1RequestGraphicsPipeline();
+        if (pipeline && d1_fast) {
+            d1_last_key = graphics_key;
+            d1_last_pipeline = pipeline;
+        }
+        return pipeline; // null while it compiles: the rasterizer skips this draw
+    }
     const auto [it, is_new] = graphics_pipelines.try_emplace(graphics_key);
     if (is_new) {
         const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(graphics_key);
@@ -440,6 +448,106 @@ const GraphicsPipeline* PipelineCache::GetGraphicsPipeline(const DrawIndirectPar
     if (d1_fast) {
         d1_last_key = graphics_key;
         d1_last_pipeline = it->second.get();
+    }
+    return it->second.get();
+}
+
+bool PipelineCache::D1AsyncOn() {
+    if (!d1_async_checked) { // first draw, after WarmUp: decided once, on the GPU thread
+        d1_async_checked = true;
+        // Shader hot-reload (shader collect) erases pipelines by module, which a pending
+        // background build could miss, so that debug mode keeps the synchronous path.
+        if (D1Async::Enabled() && !EmulatorSettings.IsShaderCollect()) {
+            const unsigned workers = D1Async::WorkerCount();
+            d1_graphics_queue = std::make_unique<D1GraphicsQueue>(workers);
+            LOG_INFO(Render_Vulkan, "D1: background pipeline compiles on, {} worker(s)", workers);
+        } else {
+            LOG_INFO(Render_Vulkan, "D1: background pipeline compiles off");
+        }
+    }
+    return d1_graphics_queue != nullptr;
+}
+
+const GraphicsPipeline* PipelineCache::D1RequestGraphicsPipeline() {
+    auto& queue = *d1_graphics_queue;
+    auto status = queue.Poll(graphics_key);
+    if (!status) {
+        const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(graphics_key);
+        LOG_INFO(Render_Vulkan, "Compiling graphics pipeline {:#x} (background)", pipeline_hash);
+
+        // Everything the build reads is copied now: while the worker runs, the GPU thread keeps
+        // changing infos/runtime_infos/fetch_shader, the shared Shader::Info of each program
+        // (user data, flattened sharps) and the guest registers. Guest-derived state goes into
+        // sdata here, so the worker constructs with preloading=true and never reads guest memory.
+        struct Snapshot {
+            GraphicsPipelineKey key{};
+            std::array<std::optional<Shader::Info>, MaxShaderStages> info_copies;
+            std::array<const Shader::Info*, MaxShaderStages> info_ptrs{};
+            std::array<Shader::RuntimeInfo, MaxShaderStages> runtime_infos{};
+            std::optional<Shader::Gcn::FetchShaderData> fetch;
+            GraphicsPipeline::SerializationSupport sdata;
+            std::array<const Shader::Info*, MaxShaderStages> live_infos{};
+            std::array<vk::ShaderModule, MaxShaderStages> modules{};
+        };
+        auto snap = std::make_shared<Snapshot>();
+        snap->key = graphics_key;
+        for (size_t i = 0; i < MaxShaderStages; ++i) {
+            if (infos[i]) {
+                snap->info_copies[i].emplace(*infos[i]);
+                snap->info_ptrs[i] = &*snap->info_copies[i];
+            }
+        }
+        snap->runtime_infos = runtime_infos;
+        if (fetch_shader) {
+            snap->fetch = *fetch_shader;
+        }
+        GraphicsPipeline::PrepareSerializationData(instance, graphics_key, infos, runtime_infos,
+                                                   fetch_shader, snap->sdata);
+        snap->live_infos = infos;
+        snap->modules = modules;
+
+        status = queue.Request(graphics_key, [this, snap]() -> D1BuiltGraphics {
+            Snapshot& s = *snap;
+            D1BuiltGraphics built{};
+            built.pipeline = std::make_unique<GraphicsPipeline>(
+                instance, scheduler, desc_heap, profile, s.key, *pipeline_cache, s.info_ptrs,
+                s.runtime_infos, s.fetch ? &*s.fetch : nullptr, s.modules, s.sdata, true);
+            built.sdata = s.sdata;
+            built.live_infos = s.live_infos;
+            built.modules = s.modules;
+            return built;
+        });
+    }
+
+    std::optional<D1BuiltGraphics> built;
+    switch (*status) {
+    case D1GraphicsQueue::Status::Ready:
+        built = queue.Take(graphics_key);
+        break;
+    case D1GraphicsQueue::Status::MustWait:
+        LOG_WARNING(Render_Vulkan, "D1: waited for a background pipeline compile");
+        built = queue.Wait(graphics_key);
+        break;
+    case D1GraphicsQueue::Status::Pending:
+        D1DrawPerf::Count(D1DrawPerf::Counter::AsyncPipelineSkips);
+        return nullptr;
+    }
+    if (!built || !built->pipeline) {
+        return nullptr;
+    }
+    return D1AddGraphicsPipeline(std::move(*built));
+}
+
+const GraphicsPipeline* PipelineCache::D1AddGraphicsPipeline(D1BuiltGraphics&& built) {
+    // The worker built from snapshot Infos; draws must read the live ones.
+    built.pipeline->SetStages(built.live_infos);
+    const GraphicsPipelineKey& key = built.pipeline->GetGraphicsKey();
+    const auto pipeline_hash = std::hash<GraphicsPipelineKey>{}(key);
+    RegisterPipelineData(key, pipeline_hash, built.sdata);
+    ++num_new_pipelines;
+    auto [it, is_new] = graphics_pipelines.try_emplace(key);
+    if (is_new) {
+        it.value() = std::move(built.pipeline);
     }
     return it->second.get();
 }

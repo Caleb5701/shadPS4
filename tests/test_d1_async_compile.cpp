@@ -5,11 +5,13 @@
 // Builds alone, like the other test_d1_*:
 //   c++ -std=c++20 -O2 -pthread -I src tests/test_d1_async_compile.cpp && ./a.out
 
+#undef NDEBUG
 #include <atomic>
 #include <cassert>
 #include <chrono>
 #include <cstdio>
 #include <cstdlib>
+#include <memory>
 #include <thread>
 #include "video_core/renderer_vulkan/d1_async_compile.h"
 
@@ -49,6 +51,24 @@ static void TestReadyThenTake() {
     assert(!q.Take(7)); // forgotten once taken
 }
 
+static void TestPoll() {
+    Queue q{1};
+    assert(!q.Poll(5)); // unknown key
+    q.Request(5, [] { return 5; });
+    std::optional<Queue::Status> s;
+    for (int i = 0; i < 2000; ++i) {
+        s = q.Poll(5);
+        assert(s);
+        if (*s == Queue::Status::Ready) {
+            break;
+        }
+        std::this_thread::sleep_for(1ms);
+    }
+    assert(s == Queue::Status::Ready);
+    assert(*q.Take(5) == 5);
+    assert(!q.Poll(5)); // forgotten once taken
+}
+
 static void TestMustWaitAfterMaxSkips() {
     Queue q{1};
     std::atomic<bool> release{false};
@@ -59,15 +79,28 @@ static void TestMustWaitAfterMaxSkips() {
         return 1;
     });
     q.Request(2, [] { return 2; }); // queued behind the blocked worker
-    Queue::Status s = Queue::Status::Pending;
+    std::optional<Queue::Status> s;
     for (std::uint32_t i = 0; i <= Queue::MaxSkips; ++i) {
-        s = q.Request(2, nullptr);
+        s = q.Poll(2);
     }
     assert(s == Queue::Status::MustWait);
     const auto v = q.Wait(2); // still queued: built on this thread, no deadlock
     assert(v && *v == 2);
     release = true;
     assert(*q.Wait(1) == 1);
+}
+
+static void TestMoveOnlyValue() {
+    // The pipeline cache stores std::unique_ptr pipelines; the build function itself must stay
+    // copyable (std::function), so it holds shared state rather than the value.
+    CompileQueue<int, std::unique_ptr<int>> q{1};
+    auto shared = std::make_shared<int>(9);
+    q.Request(1, [shared] { return std::make_unique<int>(*shared); });
+    q.Request(2, [shared] { return std::make_unique<int>(*shared + 1); });
+    auto a = q.Wait(1);
+    auto b = q.Wait(2);
+    assert(a && **a == 9);
+    assert(b && **b == 10);
 }
 
 static void TestWaitUnknownKey() {
@@ -107,7 +140,9 @@ static void TestWorkerCount() {
 int main() {
     TestBuildsOnceAndSkipsWhilePending();
     TestReadyThenTake();
+    TestPoll();
     TestMustWaitAfterMaxSkips();
+    TestMoveOnlyValue();
     TestWaitUnknownKey();
     TestManyKeys();
     TestDestroyWithQueuedWork();

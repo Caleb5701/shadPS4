@@ -50,9 +50,9 @@ inline unsigned WorkerCount(unsigned hw = std::thread::hardware_concurrency()) {
     return std::clamp(hw / 2, 1u, 4u);
 }
 
-/// Builds values for keys on worker threads, each key once. Request/Take/Wait are called from one
-/// owner thread (the GPU command thread); the build functions run on the workers and must not
-/// touch state the owner changes.
+/// Builds values for keys on worker threads, each key once. Request/Poll/Take/Wait are called
+/// from one owner thread (the GPU command thread); the build functions run on the workers and
+/// must not touch state the owner changes.
 template <typename Key, typename Value, typename Hash = std::hash<Key>>
 class CompileQueue {
 public:
@@ -94,10 +94,19 @@ public:
             work_cv.notify_one();
             return Status::Pending;
         }
-        if (job.value) {
-            return Status::Ready;
+        return StatusOf(job);
+    }
+
+    /// Like Request for a key already requested, without a build function; nullopt when the key
+    /// is unknown (never requested, or already taken). Lets the caller make the (costly) build
+    /// function only once per key instead of on every skipped use.
+    std::optional<Status> Poll(const Key& key) {
+        std::scoped_lock lk{mutex};
+        const auto it = jobs.find(key);
+        if (it == jobs.end()) {
+            return std::nullopt;
         }
-        return ++job.skips > MaxSkips ? Status::MustWait : Status::Pending;
+        return StatusOf(it->second);
     }
 
     /// Takes a finished value out of the queue; the key is then forgotten.
@@ -125,7 +134,7 @@ public:
             it->second.build = nullptr;
             std::erase(queue, key);
             lk.unlock();
-            Value v = build();
+            std::optional<Value> v{build()};
             lk.lock();
             jobs.erase(key);
             return v;
@@ -150,6 +159,13 @@ private:
         std::optional<Value> value;
         std::uint32_t skips = 0;
     };
+
+    static Status StatusOf(Job& job) {
+        if (job.value) {
+            return Status::Ready;
+        }
+        return ++job.skips > MaxSkips ? Status::MustWait : Status::Pending;
+    }
 
     void Run() {
         std::unique_lock lk{mutex};

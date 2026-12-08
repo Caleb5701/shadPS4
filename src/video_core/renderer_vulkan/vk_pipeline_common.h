@@ -57,6 +57,15 @@ public:
         return is_compute;
     }
 
+    /// D1: a pipeline built on a compile worker from snapshot copies of the stage Infos is pointed
+    /// back at the live Infos (which the pipeline cache refreshes every draw) before first use.
+    /// GPU thread only.
+    void SetStages(std::span<const Shader::Info* const> live) {
+        for (std::size_t i = 0; i < live.size() && i < stages.size(); ++i) {
+            stages[i] = live[i];
+        }
+    }
+
     using DescriptorWrites = std::vector<vk::WriteDescriptorSet>;
     void BindResources(DescriptorWrites& set_writes, const Shader::PushData& push_data) const;
 

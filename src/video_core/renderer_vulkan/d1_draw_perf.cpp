@@ -150,14 +150,14 @@ void MaybeLog() {
              "(pipeline {:.2f}, resources {:.2f}, record {:.2f}), slowest {:.0f} us; GPU thread "
              "{:.0f}% in calls; skipped binds: pipeline {:.0f}%, vertex input {:.0f}%, vertex "
              "buffers {:.0f}%, index buffer {:.0f}%; pipeline memo {:.0f}%; guest wait spins "
-             "{:.0f}/s ({:.0f} yields)",
+             "{:.0f}/s ({:.0f} yields); draws skipped for background compiles {:.0f}/s",
              s.draws * per_s, s.indirect * per_s, s.dispatches * per_s,
              w.Get(Counter::Submits) * per_s, w.Get(Counter::GuestSubmits) * per_s,
              w.Get(Counter::GuestCommandBuffers) * per_s, s.us_per_call, s.us_phase[0],
              s.us_phase[1], s.us_phase[2], s.us_max, s.busy * 100, s.skipped_pipeline * 100,
              s.skipped_vertex_input * 100, s.skipped_vertex_buffers * 100,
              s.skipped_index_buffer * 100, s.memo_hits * 100, w.Get(Counter::WaitSpins) * per_s,
-             w.Get(Counter::WaitYields) * per_s);
+             w.Get(Counter::WaitYields) * per_s, w.Get(Counter::AsyncPipelineSkips) * per_s);
     Reset(w);
     LogDecomposition(static_cast<double>(now - start));
     Core::D1ThreadCpu::MaybeLog();

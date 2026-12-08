@@ -116,6 +116,15 @@ public:
                          VertexInputs<AmdGpu::Buffer>& guest_buffers, u32 step_rate_0,
                          u32 step_rate_1) const;
 
+    /// D1: fills sdata from the current draw's guest state, as the constructor does when not
+    /// preloading. The async compile path calls it on the GPU thread, then builds the pipeline on
+    /// a worker with preloading=true so the worker never reads guest memory or registers.
+    static void PrepareSerializationData(
+        const Instance& instance, const GraphicsPipelineKey& key,
+        std::span<const Shader::Info*, MaxShaderStages> infos,
+        std::span<const Shader::RuntimeInfo, MaxShaderStages> runtime_infos,
+        const Shader::Gcn::FetchShaderData* fetch_shader, SerializationSupport& sdata);
+
 private:
     void BuildDescSetLayout(bool preloading);
 

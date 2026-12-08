@@ -3,11 +3,15 @@
 
 #pragma once
 
+#include <array>
+#include <memory>
+#include <optional>
 #include <variant>
 #include <tsl/robin_map.h>
 #include "shader_recompiler/profile.h"
 #include "shader_recompiler/recompiler.h"
 #include "shader_recompiler/specialization.h"
+#include "video_core/renderer_vulkan/d1_async_compile.h"
 #include "video_core/renderer_vulkan/vk_compute_pipeline.h"
 #include "video_core/renderer_vulkan/vk_graphics_pipeline.h"
 #include "video_core/renderer_vulkan/vk_resource_pool.h"
@@ -119,6 +123,19 @@ private:
         return num_new_pipelines > 0;
     }
 
+    // D1 (D1_ASYNC_SHADERS): a graphics pipeline built on a compile worker, with what the GPU
+    // thread needs to register it.
+    struct D1BuiltGraphics {
+        std::unique_ptr<GraphicsPipeline> pipeline;
+        GraphicsPipeline::SerializationSupport sdata;
+        std::array<const Shader::Info*, MaxShaderStages> live_infos{};
+        std::array<vk::ShaderModule, MaxShaderStages> modules{};
+    };
+    using D1GraphicsQueue = D1Async::CompileQueue<GraphicsPipelineKey, D1BuiltGraphics>;
+    bool D1AsyncOn();
+    const GraphicsPipeline* D1RequestGraphicsPipeline();
+    const GraphicsPipeline* D1AddGraphicsPipeline(D1BuiltGraphics&& built);
+
 private:
     const Instance& instance;
     Scheduler& scheduler;
@@ -147,6 +164,11 @@ private:
     tsl::robin_map<vk::ShaderModule,
                    std::vector<std::variant<GraphicsPipelineKey, ComputePipelineKey>>>
         module_related_pipelines;
+
+    // D1: background graphics pipeline compiles; null when D1_ASYNC_SHADERS=0 or when collecting
+    // shaders for debug. Last member, so its workers stop before anything they use is destroyed.
+    bool d1_async_checked{};
+    std::unique_ptr<D1GraphicsQueue> d1_graphics_queue;
 };
 
 } // namespace Vulkan
